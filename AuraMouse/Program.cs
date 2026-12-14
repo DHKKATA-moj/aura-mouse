@@ -41,8 +41,13 @@ internal static class Program
 
         // The cursor is hidden while controlling another computer; make sure it always comes back.
         CursorHider.Restore();
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => CursorHider.Show();
-        AppDomain.CurrentDomain.UnhandledException += (_, _) => CursorHider.Show();
+        // Closing or crashing, the hooks come off and the cursor is let go, so the mouse can never stay stuck.
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => InputCapture.ReleaseAll("app closing");
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            StateLog.Add($"crash: {(e.ExceptionObject as Exception)?.GetType().Name}");
+            InputCapture.ReleaseAll("app crashed");
+        };
 
         AutoStart.Refresh();
         ApplicationConfiguration.Initialize();
@@ -53,6 +58,6 @@ internal static class Program
             while (showRequest.WaitOne()) form.BringBack();
         }) { IsBackground = true }.Start();
         Application.Run(form);
-        CursorHider.Show();
+        InputCapture.ReleaseAll("app closed");
     }
 }

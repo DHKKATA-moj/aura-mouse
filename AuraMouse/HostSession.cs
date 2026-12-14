@@ -32,6 +32,18 @@ internal sealed class HostSession : IDisposable
         public int PairId { get; set; } // which saved computer this is
         public bool IsPhone { get; init; } // no screen to cross over to: it only drives us as a touchpad
         public byte[] FileKey { get; } = RandomNumberGenerator.GetBytes(32);
+
+        long _lastHeard = Environment.TickCount64;
+        volatile bool _pings; // older versions and the phone never ping, so they're never thought silent
+
+        public void Heard(MsgType type)
+        {
+            Volatile.Write(ref _lastHeard, Environment.TickCount64);
+            if (type == MsgType.Ping) _pings = true;
+        }
+
+        /// Its app has said nothing for a few seconds: frozen, crashed, or the network's gone.
+        public bool Silent => _pings && Environment.TickCount64 - Volatile.Read(ref _lastHeard) > Net.SilentAfterMs;
     }
 
     /// Files offered to a client, waiting for it to connect and fetch them (again, after a break).
@@ -140,17 +152,22 @@ internal sealed class HostSession : IDisposable
         _capture.LocalMouse = OnLocalMouse;
         _capture.LocalKey = vk =>
         {
-            if (_driver != null) TakeBackFromDriver();
+            if (_driver != null) TakeBackFromDriver("keyboard here was used");
             _clipboard.KeyDown(vk);
         };
-        _capture.Escape = () => { if (_active is { } a) { Post(a, MsgType.Release); ComeBack(a, 5000); } };
+        _capture.Escape = () =>
+        {
+            if (_active is { } a) { Post(a, MsgType.Release); ComeBack(a, 5000, "way-back shortcut"); }
+            if (_driver != null) TakeBackFromDriver("way-back shortcut");
+        };
         _capture.LockShortcut = ToggleLock;
         _capture.FrontWalledOff = () =>
         {
-            _capture.Escape?.Invoke();
-            if (_driver != null) TakeBackFromDriver();
+            if (_active is { } a) { Post(a, MsgType.Release); ComeBack(a, 5000, "administrator window in front"); }
+            if (_driver != null) TakeBackFromDriver("administrator window in front");
         };
         _capture.Install();
+        _ = Task.Run(() => HeartbeatLoop(_cts.Token));
         // Not on the window's thread: started there, every await would come back to it, and any busy
         // moment (a slow clipboard, a redraw) would hold up all the mouse movement passing through here.
         _ = Task.Run(() => AcceptLoop(_cts.Token));
@@ -334,11 +351,12 @@ internal sealed class HostSession : IDisposable
             while (true)
             {
                 var m = await channel.ReceiveAsync(conn.Token);
+                peer.Heard(m.Type);
                 switch (m.Type)
                 {
                     case MsgType.Leave: OnLeave(peer, m.B); break;
                     case MsgType.ClientEnter: OnClientEnter(peer, m.B); break;
-                    case MsgType.TakeOver: OnTakeOver(peer); break;
+                    case MsgType.TakeOver: OnTakeOver(peer, $"{peer.Name} took its mouse back"); break;
                     case MsgType.DragStart: OnDragStart(peer, m); break;
                     case MsgType.Move or MsgType.Button or MsgType.Wheel or MsgType.Key or MsgType.TextInput: OnDriverInput(peer, m); break;
                     case MsgType.Clipboard: OnClipboard(peer, m); break;
@@ -361,7 +379,7 @@ internal sealed class HostSession : IDisposable
             if (peer != null)
             {
                 lock (_lock) _peers = _peers.Where(p => p != peer).ToArray();
-                OnTakeOver(peer); // whatever it was doing with the cursor, that's over
+                OnTakeOver(peer, $"{peer.Name} disconnected"); // whatever it was doing with the cursor, that's over
                 foreach (var (id, pending) in _outgoing)
                     if (pending.PeerId == peer.Id) _outgoing.TryRemove(id, out _);
                 TransferCenter.FailWaiting(peer.Id);
@@ -408,6 +426,30 @@ internal sealed class HostSession : IDisposable
 
     static void Post(Peer peer, MsgType type, int a = 0, int b = 0, int c = 0) =>
         peer.Outbox.Writer.TryWrite(new Msg(type, a, b, c));
+
+    /// Tells every computer we're alive, and lets go of any that has gone quiet while it holds our mouse
+    /// or cursor: a frozen computer would otherwise keep this one's own mouse swallowed for ever.
+    async Task HeartbeatLoop(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                foreach (var p in _peers) Post(p, MsgType.Ping);
+                if (_active is { } a && a.Silent)
+                {
+                    Post(a, MsgType.Release);
+                    ComeBack(a, 5000, $"{a.Name} stopped answering");
+                }
+                if (_driver is { } d && d.Silent) TakeBackFromDriver($"{d.Name} stopped answering");
+                if (_relay is { } r && r.Silent) OnTakeOver(r, $"{r.Name} stopped answering");
+            }
+            catch (Exception e) { StateLog.Add($"heartbeat error: {e.GetType().Name}"); }
+
+            try { await Task.Delay(Net.PingEveryMs, ct); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
 
     void WrongCode() => StatusChanged?.Invoke(CodeLocked ? SessionStatus.CodeLocked : SessionStatus.WrongCodeAttempt);
 
@@ -481,13 +523,13 @@ internal sealed class HostSession : IDisposable
         if (_driver != null)
         {
             // Our own mouse was touched while another computer's mouse was in control: ours wins.
-            if (msg != WM_MOUSEMOVE || !_player.IsOwnMove(pt)) TakeBackFromDriver();
+            if (msg != WM_MOUSEMOVE || !_player.IsOwnMove(pt)) TakeBackFromDriver("mouse here was used");
             return false;
         }
 
         if (msg != WM_MOUSEMOVE || _peers.Length == 0 || _locked) return false;
         var edge = InputCapture.EdgeAt(pt);
-        if (edge == Edge.None || PeerFor(edge) is not { } target) return false;
+        if (edge == Edge.None || PeerFor(edge) is not { } target || target.Silent) return false; // never cross to a frozen computer
 
         if (_capture.LeftButtonDown)
         {
@@ -521,13 +563,13 @@ internal sealed class HostSession : IDisposable
     {
         Post(peer, MsgType.Enter, (int)edge.Opposite(), Net.RatioAlong(edge, pt.X, pt.Y, SystemInformation.VirtualScreen));
         _active = peer;
-        _capture.Begin(m => peer.Outbox.Writer.TryWrite(m));
+        _capture.Begin(m => peer.Outbox.Writer.TryWrite(m), $"crossed to {peer.Name} ({edge})");
         PeersChanged?.Invoke();
     }
 
-    void ComeBack(Peer peer, int ratio)
+    void ComeBack(Peer peer, int ratio, string why)
     {
-        _capture.End();
+        _capture.End(why);
         _active = null;
         var at = Net.PointOnEdge(peer.Edge, ratio, SystemInformation.VirtualScreen, inset: 2);
         SetCursorPos(at.X, at.Y);
@@ -548,7 +590,8 @@ internal sealed class HostSession : IDisposable
             (oldActive, oldDriver, oldRelay) = (_active, _driver, _relay);
             (_active, _driver, _relay) = (null, peer, null);
         }
-        if (oldActive != null) { _capture.End(); Post(oldActive, MsgType.Release); }
+        if (oldActive != null) { _capture.End($"{peer.Name}'s mouse came over"); Post(oldActive, MsgType.Release); }
+        StateLog.Add($"driven by {peer.Name}");
         if (oldDriver != null && oldDriver != peer) Post(oldDriver, MsgType.StopDriving);
         if (oldRelay != null) { Post(oldRelay, MsgType.Release); CursorHider.Show(); }
 
@@ -607,7 +650,7 @@ internal sealed class HostSession : IDisposable
 
     void OnLeave(Peer peer, int ratio)
     {
-        if (_active == peer) ComeBack(peer, ratio);
+        if (_active == peer) ComeBack(peer, ratio, $"cursor came back from {peer.Name}");
         else if (_relay == peer)
         {
             // Back on our screen, still driven by the same client.
@@ -646,7 +689,7 @@ internal sealed class HostSession : IDisposable
     }
 
     /// A client's own mouse or keyboard was touched (or it disconnected): it is local again.
-    void OnTakeOver(Peer peer)
+    void OnTakeOver(Peer peer, string why)
     {
         if (_carry?.From == peer) CancelCarry();
         if (_driver == peer)
@@ -655,10 +698,12 @@ internal sealed class HostSession : IDisposable
             lock (_lock) { relay = _relay; _driver = _relay = null; }
             if (relay != null) { Post(relay, MsgType.Release); CursorHider.Show(); }
             else InputPlayer.ReleaseModifiers();
+            StateLog.Add($"no longer driven: {why}");
         }
-        else if (_active == peer) ComeBack(peer, 5000);
+        else if (_active == peer) ComeBack(peer, 5000, why);
         else if (_relay == peer)
         {
+            StateLog.Add($"cursor back from relay: {why}");
             _relay = null;
             CursorHider.Show();
             _player.PlaceAt(peer.Edge, 5000, inset: 2);
@@ -666,7 +711,7 @@ internal sealed class HostSession : IDisposable
         PeersChanged?.Invoke();
     }
 
-    void TakeBackFromDriver()
+    void TakeBackFromDriver(string why)
     {
         CancelCarry();
         Peer? driver, relay;
@@ -675,6 +720,7 @@ internal sealed class HostSession : IDisposable
             (driver, relay) = (_driver, _relay);
             _driver = _relay = null;
         }
+        if (driver != null) StateLog.Add($"no longer driven by {driver.Name}: {why}");
         if (driver != null) Post(driver, MsgType.StopDriving);
         if (relay != null) { Post(relay, MsgType.Release); CursorHider.Show(); }
         InputPlayer.ReleaseModifiers();

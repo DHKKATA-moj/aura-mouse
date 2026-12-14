@@ -75,6 +75,7 @@ internal sealed class InputCapture : IDisposable
         };
         _thread.Start();
         ready.Wait();
+        lock (Live) Live.Add(this);
         if (!Elevation.IsAdmin) _watch = new System.Threading.Timer(_ => Watch(), null, 250, 250);
     }
 
@@ -88,20 +89,50 @@ internal sealed class InputCapture : IDisposable
         finally { Volatile.Write(ref _watching, 0); }
     }
 
-    public void Begin(Action<Msg> sink)
+    /// From here on this computer's own mouse and keyboard go to another computer, not to this one.
+    public void Begin(Action<Msg> sink, string why)
     {
         var primary = Screen.PrimaryScreen!.Bounds;
         _park = new POINT { X = primary.Left + primary.Width / 2, Y = primary.Top + primary.Height / 2 };
+        bool was = _sink != null;
         _sink = sink;
         CursorHider.Hide(); // only the cursor on the computer being controlled should show
         SetCursorPos(_park.X, _park.Y);
+        if (!was) StateLog.Add($"local -> remote: {why}");
     }
 
-    public void End()
+    public void End(string why)
     {
         if (_sink == null) return;
         _sink = null;
         CursorHider.Show();
+        StateLog.Add($"remote -> local: {why}");
+    }
+
+    /// Whatever state things are in, this computer's own mouse and keyboard work here again, the cursor
+    /// shows and can go anywhere. For the emergency shortcut, a crash, and closing.
+    public void ForceLocal(string why)
+    {
+        End(why);
+        CursorHider.Show();
+        CursorHider.Restore();
+        ClipCursor(IntPtr.Zero);
+    }
+
+    static readonly List<InputCapture> Live = [];
+
+    /// The app is going down (closing or crashing): no hook may outlive it holding the mouse.
+    public static void ReleaseAll(string why)
+    {
+        InputCapture[] all;
+        lock (Live) all = [.. Live];
+        foreach (var capture in all)
+        {
+            try { capture.ForceLocal(why); capture.Dispose(); }
+            catch (Exception) { } // already on the way out; the rest must still happen
+        }
+        CursorHider.Restore();
+        ClipCursor(IntPtr.Zero);
     }
 
     /// Which screen edge the cursor is pressed against, ignoring the corners.
@@ -130,7 +161,9 @@ internal sealed class InputCapture : IDisposable
         {
             if (msg == WM_LBUTTONDOWN) LeftButtonDown = true;
             else if (msg == WM_LBUTTONUP) LeftButtonDown = false;
-            return LocalMouse?.Invoke(msg, info.pt) == true ? 1 : CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+            // Swallowed only when that event really took the mouse across; otherwise it's this computer's and always goes through.
+            bool crossed = LocalMouse?.Invoke(msg, info.pt) == true && _sink != null;
+            return crossed ? 1 : CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }
         if (msg == WM_LBUTTONUP) LeftButtonDown = false; // released while over the other computer
 
@@ -165,7 +198,14 @@ internal sealed class InputCapture : IDisposable
         bool capturing = sink != null;
         // Both always see every key, so each knows what's held whichever one fires.
         bool locked = _lockChord.Key((int)k.vkCode, up, capturing, Shortcuts.Lock, () => LockShortcut?.Invoke());
-        bool escaped = _escapeChord.Key((int)k.vkCode, up, capturing, capturing ? Shortcuts.Escape : [], () => Escape?.Invoke());
+        // The way-back shortcut works at any time, not only while capturing: it's also the emergency
+        // exit if this computer ever thinks it's somewhere it isn't.
+        bool escaped = _escapeChord.Key((int)k.vkCode, up, capturing, Shortcuts.Escape, () =>
+        {
+            StateLog.Add("emergency shortcut pressed");
+            try { Escape?.Invoke(); }
+            finally { ForceLocal("emergency shortcut"); }
+        });
         if (locked || escaped) return 1;
 
         if (sink == null)
@@ -182,7 +222,8 @@ internal sealed class InputCapture : IDisposable
     public void Dispose()
     {
         _watch?.Dispose();
-        End();
+        End("closing");
+        lock (Live) Live.Remove(this);
         if (_thread == null) return;
         PostThreadMessage(_threadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero); // the thread unhooks and exits
         _thread.Join(TimeSpan.FromSeconds(1));

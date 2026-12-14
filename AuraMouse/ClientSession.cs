@@ -40,6 +40,12 @@ internal sealed class ClientSession : IDisposable
     volatile byte[]? _fileKey;
     int _peerId;
 
+    long _lastHeard;
+    volatile bool _hostPings; // an older host never pings, so it's never thought silent
+
+    /// The host's app has said nothing for a few seconds: frozen, crashed, or the network's gone.
+    bool HostSilent => _hostPings && Environment.TickCount64 - Volatile.Read(ref _lastHeard) > Net.SilentAfterMs;
+
     public event Action<SessionStatus>? StatusChanged;
     public event Action<string, IPAddress>? HostFound;
     /// The host gave us a key for connecting without the code from now on.
@@ -57,18 +63,23 @@ internal sealed class ClientSession : IDisposable
         _capture.LocalMouse = OnLocalMouse;
         _capture.LocalKey = vk =>
         {
-            if (_active) TakeOverLocally();
+            if (_active) TakeOverLocally("keyboard here was used");
             _clipboard.KeyDown(vk);
         };
         _capture.LockShortcut = ToggleLock;
         _capture.Escape = () =>
         {
-            StopDrivingLocally(5000);
+            StopDrivingLocally(5000, "way-back shortcut");
+            if (_active) TakeOverLocally("way-back shortcut");
             Post(new Msg(MsgType.TakeOver));
         };
         _capture.FrontWalledOff = () =>
         {
-            if (_driving) _capture.Escape?.Invoke();
+            if (_driving)
+            {
+                StopDrivingLocally(5000, "administrator window in front");
+                Post(new Msg(MsgType.TakeOver));
+            }
             if (_active) GiveBack();
         };
     }
@@ -198,11 +209,14 @@ internal sealed class ClientSession : IDisposable
         var confirm = await channel.ReceiveAsync(timeout.Token);
         if (confirm.Type != MsgType.Welcome) throw new InvalidDataException("Host failed to confirm");
 
+        _hostPings = false;
+        Volatile.Write(ref _lastHeard, Environment.TickCount64);
         _connected = true;
         _outbox = Channel.CreateUnbounded<Msg>(new() { SingleReader = true });
         var outbox = _outbox;
         _ = Task.Run(() => SendLoop(channel, outbox, _cts.Token)); // off the window's thread, or a busy window holds up the mouse
         _ = Task.Run(() => ReceiveLoop(channel, _cts.Token));
+        _ = Task.Run(() => HeartbeatLoop(outbox, _cts.Token));
         Post(Wake.InfoMessage());
 
         // Watch our own mouse and keyboard, so they can drive the host too.
@@ -216,6 +230,29 @@ internal sealed class ClientSession : IDisposable
 
     /// Everything we send goes through one queue, so the hook and the network thread never write at once.
     void Post(Msg m) => _outbox.Writer.TryWrite(m);
+
+    /// Tells the host we're alive, and takes our own mouse back if the host goes quiet while it has it:
+    /// a frozen host would otherwise keep this computer's mouse swallowed for ever.
+    async Task HeartbeatLoop(Channel<Msg> outbox, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && _connected && _outbox == outbox)
+        {
+            outbox.Writer.TryWrite(new Msg(MsgType.Ping));
+            if (HostSilent)
+            {
+                if (_driving) StopDrivingLocally(5000, $"{_hostName} stopped answering");
+                if (_active)
+                {
+                    _active = false;
+                    CancelCarry();
+                    InputPlayer.ReleaseModifiers();
+                    StateLog.Add($"no longer driven: {_hostName} stopped answering");
+                }
+            }
+            try { await Task.Delay(Net.PingEveryMs, ct); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
 
     static async Task SendLoop(SecureChannel channel, Channel<Msg> outbox, CancellationToken ct)
     {
@@ -232,14 +269,19 @@ internal sealed class ClientSession : IDisposable
         try
         {
             while (true)
-                Handle(await channel.ReceiveAsync(ct));
+            {
+                var m = await channel.ReceiveAsync(ct);
+                Volatile.Write(ref _lastHeard, Environment.TickCount64);
+                if (m.Type == MsgType.Ping) _hostPings = true;
+                Handle(m);
+            }
         }
         catch { }
 
         _connected = false;
         _outbox.Writer.TryComplete();
         channel.Dispose();
-        if (_driving) StopDrivingLocally(5000);
+        if (_driving) StopDrivingLocally(5000, "disconnected from the host");
         if (_active) InputPlayer.ReleaseModifiers();
         _active = false;
         if (!ct.IsCancellationRequested) StatusChanged?.Invoke(SessionStatus.Disconnected);
@@ -251,9 +293,10 @@ internal sealed class ClientSession : IDisposable
         {
             // ── the host's mouse (or one passing through it) controls us ──
             case MsgType.Enter:
-                if (_driving) StopDrivingLocally(5000);
+                if (_driving) StopDrivingLocally(5000, $"{_hostName}'s mouse came over");
                 _enteredFrom = (Edge)m.A;
                 _player.PlaceAt(_enteredFrom, m.B, inset: 1);
+                if (!_active) StateLog.Add($"driven by {_hostName}");
                 _active = true;
                 break;
 
@@ -281,6 +324,7 @@ internal sealed class ClientSession : IDisposable
             case MsgType.Release:
                 CancelCarry();
                 InputPlayer.ReleaseModifiers();
+                if (_active) StateLog.Add($"no longer driven: {_hostName} let go");
                 _active = false;
                 break;
 
@@ -301,15 +345,15 @@ internal sealed class ClientSession : IDisposable
             // ── our own mouse controls the host side ──
             case MsgType.YourEdge:
                 _myEdge = (Edge)m.A;
-                if (_myEdge == Edge.None && _driving) StopDrivingLocally(5000);
+                if (_myEdge == Edge.None && _driving) StopDrivingLocally(5000, "no longer placed next to the host");
                 break;
 
             case MsgType.Return:
-                if (_driving) StopDrivingLocally(m.B);
+                if (_driving) StopDrivingLocally(m.B, $"cursor came back from {_hostName}");
                 break;
 
             case MsgType.StopDriving:
-                if (_driving) StopDrivingLocally(5000);
+                if (_driving) StopDrivingLocally(5000, $"{_hostName} took control back");
                 break;
 
             case MsgType.Lock:
@@ -365,11 +409,11 @@ internal sealed class ClientSession : IDisposable
         if (_active)
         {
             // Someone touched this computer's own mouse while another one was in control: ours wins.
-            if (msg != WM_MOUSEMOVE || !_player.IsOwnMove(pt)) TakeOverLocally();
+            if (msg != WM_MOUSEMOVE || !_player.IsOwnMove(pt)) TakeOverLocally("mouse here was used");
             return false;
         }
 
-        if (msg != WM_MOUSEMOVE || _myEdge == Edge.None || _locked) return false;
+        if (msg != WM_MOUSEMOVE || _myEdge == Edge.None || _locked || HostSilent) return false; // never cross to a frozen computer
         var exit = _myEdge.Opposite(); // e.g. we sit on the host's right, so our left edge leads to it
         if (InputCapture.EdgeAt(pt) != exit) return false;
 
@@ -413,6 +457,7 @@ internal sealed class ClientSession : IDisposable
     /// The other computer's mouse goes back to it, at this point along the edge it came in by.
     void GiveBack(int ratio = 5000)
     {
+        if (_active) StateLog.Add($"no longer driven: cursor went back to {_hostName}");
         _active = false;
         CancelCarry(); // went back without dropping
         Post(new Msg(MsgType.Leave, 0, ratio));
@@ -431,19 +476,20 @@ internal sealed class ClientSession : IDisposable
         _exitEdge = exit;
         Post(new Msg(MsgType.ClientEnter, 0, Net.RatioAlong(exit, pt.X, pt.Y, SystemInformation.VirtualScreen)));
         _driving = true;
-        _capture.Begin(Post);
+        _capture.Begin(Post, $"crossed to {_hostName} ({exit})");
     }
 
-    void StopDrivingLocally(int ratio)
+    void StopDrivingLocally(int ratio, string why)
     {
-        _capture.End();
+        _capture.End(why);
         if (!_driving) return;
         _driving = false;
         _player.PlaceAt(_exitEdge, ratio, inset: 2); // just inside the edge, so it doesn't cross straight back
     }
 
-    void TakeOverLocally()
+    void TakeOverLocally(string why)
     {
+        if (_active) StateLog.Add($"no longer driven: {why}");
         CancelCarry();
         _active = false;
         InputPlayer.ReleaseModifiers();

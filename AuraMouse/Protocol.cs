@@ -57,6 +57,7 @@ internal enum MsgType : byte
     WakeInfo = 31,    // either way when connecting, payload = JSON WakeInfo: how to turn this computer on later
     Shutdown = 32,    // phone -> host, turn this computer off (after a short, cancelable delay)
     Lock = 30,        // either way, A = 1 while the mouse must stay on the screen it's on (the user's shortcut)
+    Ping = 34,        // either way, every second: "this app is still alive". Older versions and the phone ignore it
     FileKey = 40,  // host -> client, A = the client's id, payload = secret for its file connections
     FileReady = 41, // host -> client, payload = id of files the host wants to send; the client connects to fetch them
     PairKey = 42,   // host -> client after pairing with the code, A = pair id, payload = key + host name; replaces the code from now on
@@ -164,6 +165,11 @@ internal static class Net
         if (clean.Length == 0) return fallback;
         return clean.Length > 40 ? clean[..40] : clean;
     }
+
+    /// How often each side says it's alive, and how long a silent computer keeps this computer's mouse.
+    /// TCP keepalive can't tell: a computer whose app froze (its graphics driver resetting, say) still
+    /// answers it from the network card, so the connection looks fine for ever.
+    public const int PingEveryMs = 1000, SilentAfterMs = 3000;
 
     const int TcpMaxRetransmitSeconds = 5; // TCP_MAXRT, which .NET has no name for
     const int DeadAfterSeconds = 5;

@@ -61,6 +61,10 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern bool SetCursorPos(int x, int y);
 
+    /// With IntPtr.Zero: the cursor may go anywhere on the screen again.
+    [DllImport("user32.dll")]
+    public static extern bool ClipCursor(IntPtr rect);
+
     [DllImport("user32.dll")]
     public static extern bool GetCursorPos(out POINT pt);
 
